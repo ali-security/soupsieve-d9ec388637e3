@@ -147,70 +147,70 @@ class TestNthChild(util.TestCase):
             markup,
             "p:nth-child(2n-5)",
             ['0', '8', '10'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
         self.assert_selector(
             markup,
             "p:nth-child(2N-5)",
             ['0', '8', '10'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
         self.assert_selector(
             markup,
             "p:nth-child(-2n+20)",
             ['1', '7', '9'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
         self.assert_selector(
             markup,
             "p:nth-child(50n-20)",
             [],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
         self.assert_selector(
             markup,
             "p:nth-child(-2n-2)",
             [],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
         self.assert_selector(
             markup,
             "p:nth-child(9n - 1)",
             ['7'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
         self.assert_selector(
             markup,
             "p:nth-child(2n + 1)",
             ['0', '8', '10'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
         self.assert_selector(
             markup,
             "p:nth-child(-n+3)",
             ['0', '1'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
         self.assert_selector(
             markup,
             "span:nth-child(-n+3)",
             ['2'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
         self.assert_selector(
             markup,
             "body *:nth-child(-n+3)",
             ['0', '1', '2'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
     def test_nth_child_no_parent(self):

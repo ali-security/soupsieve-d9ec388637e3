@@ -52,7 +52,7 @@ class TestHas(util.TestCase):
             self.MARKUP,
             'div:not(.aaaa):has(.kkkk > p.llll)',
             ['4', '5', '6'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
     def test_has_next_sibling(self):
@@ -62,7 +62,7 @@ class TestHas(util.TestCase):
             self.MARKUP,
             'p:has(+ .dddd:has(+ div .jjjj))',
             ['2'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
     def test_has_subsequent_sibling(self):
@@ -72,7 +72,7 @@ class TestHas(util.TestCase):
             self.MARKUP,
             'p:has(~ .jjjj)',
             ['7', '8'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
     def test_has_child(self):
@@ -82,7 +82,7 @@ class TestHas(util.TestCase):
             self.MARKUP2,
             'div:has(> .bbbb)',
             ['0'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
     def test_has_case(self):
@@ -92,7 +92,7 @@ class TestHas(util.TestCase):
             self.MARKUP,
             'div:NOT(.aaaa):HAS(.kkkk > p.llll)',
             ['4', '5', '6'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
     def test_has_mixed(self):
@@ -102,14 +102,14 @@ class TestHas(util.TestCase):
             self.MARKUP2,
             'div:has(> .bbbb, .ffff, .jjjj)',
             ['0', '4', '8'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
         self.assert_selector(
             self.MARKUP2,
             'div:has(.ffff, > .bbbb, .jjjj)',
             ['0', '4', '8'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
     def test_has_nested_pseudo(self):
@@ -119,14 +119,14 @@ class TestHas(util.TestCase):
             self.MARKUP2,
             'div:has(> :not(.bbbb, .ffff, .jjjj))',
             ['2', '6', '8'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
         self.assert_selector(
             self.MARKUP2,
             'div:not(:has(> .bbbb, .ffff, .jjjj))',
             ['2', '6'],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
 
     def test_has_no_match(self):
@@ -136,8 +136,32 @@ class TestHas(util.TestCase):
             self.MARKUP2,
             'div:has(:paused)',
             [],
-            flags=util.HTML
+            flags=util.HTML | util.NOCACHE
         )
+
+    def test_many_siblings(self):
+        """Test many siblings case."""
+
+        import soupsieve as sv
+        from bs4 import BeautifulSoup
+
+        selector = "div:has(a ~ b)"
+        for n in (1000, 2000, 4000, 8000):
+            html = "<div>" + ("<a></a>" * n) + "</div>"
+            soup = BeautifulSoup(html, "html.parser")
+            self.assertEqual(len(sv.select(selector, soup)), 0)
+
+    def test_many_siblings_late_match(self):
+        """Test many siblings case where the matching sibling is in the middle."""
+
+        import soupsieve as sv
+        from bs4 import BeautifulSoup
+
+        selector = "a:has(~ b)"
+        for n in (1000, 2000, 4000, 8000):
+            html = "<div>" + ("<a></a> " * n) + "<b></b> " + ("<a></a> " * n) + "</div>"
+            soup = BeautifulSoup(html, "html.parser")
+            self.assertEqual(len(sv.select(selector, soup)), n)
 
     def test_has_empty(self):
         """Test has with empty slot due to multiple commas."""
@@ -160,3 +184,33 @@ class TestHas(util.TestCase):
         """Test `:has()` fails with trailing combinator."""
 
         self.assert_raises(':has(> has >)', SelectorSyntaxError)
+
+    def test_only_later_siblings_valid(self):
+        """Test that earlier siblings do not count."""
+
+        self.assert_selector(
+            '<div id="1"><a id="2"></a><b id="3"></b><c id="4"></c></div>',
+            "div > :has(~ b)",
+            ['2'],
+            flags=util.HTML
+        )
+
+    def test_only_later_siblings_valid_preceding(self):
+        """Test that the sibling immediately before the match is not excluded."""
+
+        self.assert_selector(
+            '<div id="0"><x id="1"></x><a id="2"></a><b id="3"></b><c id="4"></c></div>',
+            "div > :has(~ b)",
+            ['1', '2'],
+            flags=util.HTML
+        )
+
+    def test_only_later_siblings_valid_multiple(self):
+        """Test general sibling matching with multiple candidate siblings."""
+
+        self.assert_selector(
+            '<div><a id="1"></a><b id="2"></b><a id="3"></a><b id="4"></b><a id="5"></a></div>',
+            "div > :has(~ b)",
+            ['1', '2', '3'],
+            flags=util.HTML
+        )

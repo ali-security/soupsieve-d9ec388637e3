@@ -4,6 +4,7 @@ import sys
 import signal
 import time
 import soupsieve as sv
+from bs4 import BeautifulSoup
 from soupsieve.util import SelectorSyntaxError
 
 
@@ -43,6 +44,75 @@ class TestPerformance(unittest.TestCase):
             print(f"{'> %.0f s (HANG)' % LIMIT if hung else '%.3f s' % dt}")
 
         self.assertTrue(success)
+
+    def assert_select_performance(self, selector, markup, expected):
+        """Test performance of matching specific cases."""
+
+        LIMIT = 5.0
+
+        soup = BeautifulSoup(markup, 'html.parser')
+
+        signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(Timeout()))
+        signal.setitimer(signal.ITIMER_REAL, LIMIT)
+        dt = None
+        count = None
+        t = 0
+        try:
+            t = time.perf_counter()
+            count = len(sv.select(selector, soup))
+            dt = time.perf_counter() - t
+        except Timeout:
+            pass
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+
+        hung = dt is None
+        success = not hung and dt < 2.0
+
+        if not success:
+            print('Selector:', selector)
+            print(f"{'> %.0f s (HANG)' % LIMIT if hung else '%.3f s' % dt}")
+
+        self.assertTrue(success)
+        self.assertEqual(count, expected)
+
+    def test_performance_has_general_sibling_no_match(self):
+        """Test performance of a general sibling combinator in `:has()` with no sibling to find."""
+
+        for n in (2000, 4000, 8000):
+            self.assert_select_performance("div:has(a ~ b)", "<div>" + "<a></a>" * n + "</div>", 0)
+
+    def test_performance_has_general_sibling_far(self):
+        """Test performance of a general sibling combinator in `:has()` with the sibling at the far end."""
+
+        for n in (2000, 4000, 8000):
+            self.assert_select_performance("a:has(~ b)", "<div>" + "<a></a>" * n + "<b></b></div>", n)
+
+    def test_performance_has_general_sibling_middle(self):
+        """Test performance of a general sibling combinator in `:has()` with the sibling in the middle."""
+
+        for n in (2000, 4000, 8000):
+            markup = "<div>" + "<a></a> " * n + "<b></b> " + "<a></a> " * n + "</div>"
+            self.assert_select_performance("a:has(~ b)", markup, n)
+
+    def test_performance_general_sibling_no_match(self):
+        """Test performance of a general sibling combinator with no sibling to find."""
+
+        for n in (2000, 4000, 8000):
+            self.assert_select_performance("b ~ a", "<div>" + "<a></a>" * n + "</div>", 0)
+
+    def test_performance_general_sibling_far(self):
+        """Test performance of a general sibling combinator with the sibling at the far end."""
+
+        for n in (2000, 4000, 8000):
+            self.assert_select_performance("b ~ a", "<div><b></b>" + "<a></a>" * n + "</div>", n)
+
+    def test_performance_general_sibling_middle(self):
+        """Test performance of a general sibling combinator with the sibling in the middle."""
+
+        for n in (2000, 4000, 8000):
+            markup = "<div>" + "<a></a> " * n + "<b></b> " + "<a></a> " * n + "</div>"
+            self.assert_select_performance("b ~ a", markup, n)
 
     def test_performance_caase(self):
         """Test performance cases."""

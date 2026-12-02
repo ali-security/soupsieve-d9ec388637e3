@@ -561,7 +561,10 @@ class CSSMatch(_DocumentNav):
         self.selectors = selectors
         self.namespaces = {} if namespaces is None else namespaces  # type: ct.Namespaces | dict[str, str]
         self.flags = flags
+        self.enable_cache = not bool(self.flags & util.NOCACHE)
         self.iframe_restrict = False
+        self.sib_cache = {}  # type: dict[tuple[int, int], int]
+        self.index_cache = {}  # type: dict[int, dict[int, int]]
 
         # Find the root element for the whole tree
         doc = scope
@@ -584,6 +587,12 @@ class CSSMatch(_DocumentNav):
         # A document can be both XML and HTML (XHTML)
         self.is_xml = self.is_xml_tree(doc)
         self.is_html = not self.is_xml or self.has_html_namespace
+
+    def reset(self) -> None:  # pragma: no cover
+        """Reset."""
+
+        self.sib_cache.clear()
+        self.index_cache.clear()
 
     def supports_namespaces(self) -> bool:
         """Check if namespaces are supported in the HTML type."""
@@ -829,6 +838,78 @@ class CSSMatch(_DocumentNav):
                 match = False
         return match
 
+    def within(self, target: bs4.Tag, parent: bs4.Tag, start: int, end: int | None = None) -> bool:
+        """
+        Check if target is within the parent's contents from `start` up to `end`.
+
+        Searching the contents for every target is quadratic on parents with many children,
+        so cache the index of each child the first time a parent is checked.
+        """
+
+        key = id(parent)
+        if key not in self.index_cache:
+            self.index_cache[key] = {id(child): i for i, child in enumerate(parent.contents)}
+        index = self.index_cache[key].get(id(target), -1)
+        return start <= index < (end if end is not None else len(parent.contents))
+
+    def match_general_sibling(self, el: bs4.Tag, relation: ct.SelectorList) -> bool:
+        """Match general sibling combinator."""
+
+        found = False
+
+        # I don't think this can ever happen, but it makes `mypy` happy
+        if isinstance(relation[0], ct.SelectorNull):  # pragma: no cover
+            return found
+
+        # Get the parent and use the ID for the cache key
+        parent = self.get_parent(el)
+        if parent is None:  # pragma: no cover
+            return found
+
+        # Check the cache to see if we already know where the first sibling is,
+        # and if we do, check if we are on the correct side of it.
+        # If we've previously searched and found no sibling, there is no sibling.
+        # Lastly, if this is our first time, setup the cache.
+        reverse = relation[0].rel_type == REL_HAS_SIBLING
+        start = len(parent) - 1 if reverse else 0
+        key = (id(parent), id(relation))
+        if key in self.sib_cache:
+            index = self.sib_cache[key]
+            if index >= 0:
+                a, b = (index + 1, start + 1) if reverse else (start, index)
+                return not self.within(el, parent, a, b)
+            else:
+                return False
+        self.sib_cache[key] = start
+
+        # Start at the furthest endpoint and walk back towards the element looking for siblings.
+        # The current element counts as a sibling, but will not cause a match.
+        passed = False
+        incr = -1 if reverse else 1
+        for child in self.get_children(parent, start=start, reverse=reverse):
+            start += incr
+            if not isinstance(child, bs4.Tag):
+                continue
+
+            # Flag that we are passing the element.
+            # Any siblings we find aren't valid for this element.
+            if child is el:
+                passed = True
+
+            # We found the furthest sibling.
+            if self.match_selectors(child, relation):
+                found = True
+                break
+
+        # Cache the index of the sibling or mark as there being no siblings.
+        self.sib_cache[key] = start if found else -1
+
+        # If we passed the current element and then found a sibling, it doesn't count as a match.
+        if passed:
+            found = False
+
+        return found
+
     def match_past_relations(self, el: bs4.Tag, relation: ct.SelectorList) -> bool:
         """Match past relationship."""
 
@@ -847,10 +928,13 @@ class CSSMatch(_DocumentNav):
             if parent:
                 found = self.match_selectors(parent, relation)
         elif relation[0].rel_type == REL_SIBLING:
-            sibling = self.get_previous_tag(el)
-            while not found and sibling:
-                found = self.match_selectors(sibling, relation)
-                sibling = self.get_previous_tag(sibling)
+            if self.enable_cache:
+                found = self.match_general_sibling(el, relation)
+            else:
+                sibling = self.get_previous_tag(el)
+                while not found and sibling:
+                    found = self.match_selectors(sibling, relation)
+                    sibling = self.get_previous_tag(sibling)
         elif relation[0].rel_type == REL_CLOSE_SIBLING:
             sibling = self.get_previous_tag(el)
             if sibling and self.is_tag(sibling):
@@ -884,10 +968,13 @@ class CSSMatch(_DocumentNav):
         elif relation[0].rel_type == REL_HAS_CLOSE_PARENT:
             found = self.match_future_child(el, relation)
         elif relation[0].rel_type == REL_HAS_SIBLING:
-            sibling = self.get_next_tag(el)
-            while not found and sibling:
-                found = self.match_selectors(sibling, relation)
-                sibling = self.get_next_tag(sibling)
+            if self.enable_cache:
+                found = self.match_general_sibling(el, relation)
+            else:
+                sibling = self.get_next_tag(el)
+                while not found and sibling:
+                    found = self.match_selectors(sibling, relation)
+                    sibling = self.get_next_tag(sibling)
         elif relation[0].rel_type == REL_HAS_CLOSE_SIBLING:
             sibling = self.get_next_tag(el)
             if sibling and self.is_tag(sibling):
