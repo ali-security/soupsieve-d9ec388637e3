@@ -16,7 +16,7 @@ class Timeout(Exception):
 class TestPerformance(unittest.TestCase):
     """Test performance."""
 
-    def assert_performance(self, selector):
+    def assert_performance(self, selector, custom=None):
         """Test performance of of specific cases."""
 
         LIMIT = 5.0
@@ -27,7 +27,7 @@ class TestPerformance(unittest.TestCase):
         t = 0
         try:
             t = time.perf_counter()
-            sv.compile(selector)
+            sv.compile(selector, custom=custom)
             dt = time.perf_counter() - t
         except SelectorSyntaxError:
             dt = time.perf_counter() - t
@@ -149,3 +149,42 @@ class TestPerformance(unittest.TestCase):
 
         for n in (2000, 4000, 8000, 16000):
             self.assert_performance("a" + " /*" * n + "b")
+
+    def test_performance_digit_escapes(self):
+        """Test performance of runs of `\\9` escapes, which can be read as a hex escape or an escaped digit."""
+
+        for n in (26, 2000, 8000):
+            self.assert_performance("[a" + "\\9" * n + "=x]")
+            self.assert_performance("[a" + "\\9" * n + "]")
+            self.assert_performance("a" + "\\9" * n + " b")
+            self.assert_performance(":a" + "\\9" * n + "!")
+            self.assert_performance(":lang(a" + "\\9" * n)
+
+    def test_performance_hex_escapes(self):
+        """Test performance of runs of hex escapes, which can take fewer hex digits than they have."""
+
+        for n in (20, 2000, 8000):
+            self.assert_performance("[a=" + "\\0000aa" * n)
+            self.assert_performance("\\0000aa" * n + "!")
+            self.assert_performance(":" + "\\0000aa" * n + "!")
+
+    def test_performance_hex_escapes_whitespace(self):
+        """Test performance of runs of hex escapes, which can leave the whitespace after them unconsumed."""
+
+        for n in (26, 2000, 8000):
+            self.assert_performance(":lang(" + "\\a ," * n + "a")
+            self.assert_performance(":-soup-contains(" + "\\a ," * n + "a")
+
+    def test_performance_string_escaped_newlines(self):
+        """Test performance of runs of escaped newlines in unterminated strings."""
+
+        for n in (26, 2000, 8000):
+            self.assert_performance('[a="' + "\\\f" * n)
+            self.assert_performance("[a='" + "\\\r" * n)
+            self.assert_performance(':lang("' + "\\\f" * n)
+
+    def test_performance_custom_escapes(self):
+        """Test performance of a custom selector name with a run of `\\9` escapes."""
+
+        for n in (26, 2000, 8000):
+            self.assert_performance("a", custom={":--a" + "\\9" * n + "!": "b"})

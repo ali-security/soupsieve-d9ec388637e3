@@ -110,8 +110,12 @@ COMMENTS = r'(?:/\*(?:[^*]|\*(?!/))*\*/)'
 # Whitespace with comments included
 WSC = fr'(?:{WS}|{COMMENTS})'
 # CSS escapes
-CSS_ESCAPES = fr'(?:\\(?:[a-f0-9]{{1,6}}{WS}?|[^\r\n\f]|$))'
-CSS_STRING_ESCAPES = fr'(?:\\(?:[a-f0-9]{{1,6}}{WS}?|[^\r\n\f]|$|{NEWLINE}))'
+# An escape must only be able to match one way, or a run of escapes backtracks exponentially.
+# A hex escape takes as many hex digits as it can (up to 6) and the whitespace that follows it, if any,
+# while a hex digit can never be escaped as itself.
+CSS_HEX_ESCAPE = fr'(?:[a-f0-9]{{6}}|[a-f0-9]{{1,5}}(?![a-f0-9]))(?:{WS}|(?!{WS}))'
+CSS_ESCAPES = fr'(?:\\(?:{CSS_HEX_ESCAPE}|[^\r\n\fa-f0-9]|$))'
+CSS_STRING_ESCAPES = fr'(?:\\(?:{CSS_HEX_ESCAPE}|[^\r\n\fa-f0-9]|$|{NEWLINE}))'
 # CSS Identifier
 IDENTIFIER = fr'''
 (?:(?:--|-?(?:[^\x00-\x2f\x30-\x40\x5B-\x5E\x60\x7B-\x9f]|{CSS_ESCAPES}))
@@ -120,7 +124,7 @@ IDENTIFIER = fr'''
 # `nth` content
 NTH = fr'(?:[-+])?(?:[0-9]+n?|n)(?:(?<=n){WSC}*(?:[-+]){WSC}*(?:[0-9]+))?'
 # Value: quoted string or identifier
-VALUE = fr'''(?:"(?:\\(?:.|{NEWLINE})|[^\\"\r\n\f])*?"|'(?:\\(?:.|{NEWLINE})|[^\\'\r\n\f])*?'|{IDENTIFIER})'''
+VALUE = fr'''(?:"(?:\\(?:{NEWLINE}|[^\r\n\f])|[^\\"\r\n\f])*?"|'(?:\\(?:{NEWLINE}|[^\r\n\f])|[^\\'\r\n\f])*?'|{IDENTIFIER})'''
 # Attribute value comparison. `!=` is handled special as it is non-standard.
 ATTR = fr'(?:{WSC}*(?P<cmp>[!~^|*$]?=){WSC}*(?P<value>{VALUE})(?:{WSC}*(?P<case>[is]))?)?{WSC}*'
 
