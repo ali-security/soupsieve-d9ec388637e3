@@ -54,3 +54,28 @@ class TestPerformance(unittest.TestCase):
             self.assert_performance("a" * n + "!")
 
         self.assert_performance("[a=" + "a" * 12000)
+
+        for n in (2000, 4000, 8000, 16000):
+            self.assert_performance("a" + " " * n + "b")
+
+        self.assert_performance("a" + " " * 20000 + "b")
+
+    def test_performance_comments(self):
+        """Test performance of runs of comments."""
+
+        for n in (2000, 4000, 8000, 16000):
+            self.assert_performance("a" + "/**/" * n + "b")
+
+        self.assert_performance("a" + "/**/" * 20000 + "b")
+
+        for n in (2000, 4000, 8000, 16000):
+            self.assert_performance("a" + " /**/" * n + " b")
+
+    def test_performance_unterminated_comments(self):
+        """Test performance of runs of unterminated comments."""
+
+        for n in (2000, 4000, 8000, 16000):
+            self.assert_performance("a" + "/* " * n)
+
+        for n in (2000, 4000, 8000, 16000):
+            self.assert_performance("a" + " /*" * n + "b")

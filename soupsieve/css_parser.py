@@ -106,7 +106,7 @@ PSEUDO_SUPPORTED = PSEUDO_SIMPLE | PSEUDO_SIMPLE_NO_MATCH | PSEUDO_COMPLEX | PSE
 NEWLINE = r'(?:\r\n|(?!\r\n)[\n\f\r])'
 WS = fr'(?:[ \t]|{NEWLINE})'
 # Comments
-COMMENTS = r'(?:/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)'
+COMMENTS = r'(?:/\*(?:[^*]|\*(?!/))*\*/)'
 # Whitespace with comments included
 WSC = fr'(?:{WS}|{COMMENTS})'
 # CSS escapes
@@ -161,8 +161,12 @@ PAT_PSEUDO_NTH_TYPE = fr'''
 PAT_PSEUDO_LANG = fr'{PAT_PSEUDO_CLASS_SPECIAL}(?P<values>{VALUE}(?:{WSC}*,{WSC}*{VALUE})*){WSC}*\)'
 # Pseudo class direction (`:dir(ltr)`)
 PAT_PSEUDO_DIR = fr'{PAT_PSEUDO_CLASS_SPECIAL}(?P<dir>ltr|rtl){WSC}*\)'
-# Combining characters (`>`, `~`, ` `, `+`, `,`)
-PAT_COMBINE = fr'{WSC}*?(?P<relation>[,+>~]|{WS}(?![,+>~])){WSC}*'
+# Combining characters (`>`, `~`, ` `, `+`, `,`) along with any comments and whitespace around them.
+# A run of comments and whitespace is matched all at once. `ws` captures whether the run has whitespace
+# before the relation, as a run of only comments does not combine selectors.
+PAT_COMBINE = fr'''
+(?=[,+>~]|{WS}|/\*){COMMENTS}*(?:(?P<ws>{WS}){WSC}*)?(?P<relation>[,+>~])?{WSC}*
+'''
 # Extra: Contains (`:contains(text)`)
 PAT_PSEUDO_CONTAINS = fr'{PAT_PSEUDO_CLASS_SPECIAL}(?P<values>{VALUE}(?:{WSC}*,{WSC}*{VALUE})*){WSC}*\)'
 
@@ -176,8 +180,6 @@ RE_NTH = re.compile(fr'(?P<s1>[-+])?(?P<a>[0-9]+n?|n)(?:(?<=n){WSC}*(?P<s2>[-+])
 RE_VALUES = re.compile(fr'(?:(?P<value>{VALUE})|(?P<split>{WSC}*,{WSC}*))', re.X)
 # Whitespace checks
 RE_WS = re.compile(WS)
-RE_WS_BEGIN = re.compile(fr'^{WSC}*')
-RE_WS_END = re.compile(fr'{WSC}*$')
 RE_CUSTOM = re.compile(fr'^{PAT_PSEUDO_CLASS_CUSTOM}$', re.X)
 
 # Constants
@@ -303,7 +305,13 @@ def escape(ident: str) -> str:
 
 
 class SelectorPattern:
-    """Selector pattern."""
+    """
+    Selector pattern.
+
+    Patterns are shared by all parsers, so they must not hold any per-match state.
+    `match` returns the token name along with the match; a name of `None` means the
+    match is consumed without being processed further.
+    """
 
     def __init__(self, name: str, pattern: str) -> None:
         """Initialize."""
@@ -311,15 +319,37 @@ class SelectorPattern:
         self.name = name
         self.re_pattern = re.compile(pattern, re.I | re.X | re.U)
 
-    def get_name(self) -> str:
-        """Get name."""
-
-        return self.name
-
-    def match(self, selector: str, index: int, flags: int) -> Match[str] | None:
+    def match(self, selector: str, index: int, flags: int) -> tuple[str | None, Match[str]] | None:
         """Match the selector."""
 
-        return self.re_pattern.match(selector, index)
+        m = self.re_pattern.match(selector, index)
+        return None if m is None else (self.name, m)
+
+
+class SelectorPatternCombinator(SelectorPattern):
+    """
+    A run of comments and whitespace might be a combinator or might just be consumed.
+
+    Process all combinators except whitespace at the start or end, and runs of only comments.
+    """
+
+    def match(self, selector: str, index: int, flags: int) -> tuple[str | None, Match[str]] | None:
+        """
+        Match the selector.
+
+        If we match at the start or end of the string and have a non-whitespace combinator, the match is bogus.
+        If we are at the start or end and the combinator is white space, then it can be consumed with no further
+        processing. Comments are not whitespace, so a run of only comments is consumed as well.
+        """
+
+        m = self.re_pattern.match(selector, index)
+        # An unterminated comment matches nothing, which must not be consumed or the parser would never advance.
+        if m is None or m.end(0) == index:
+            return None
+        relation = m.group('relation')
+        if m.start(0) == 0 or m.end(0) == len(selector):
+            return None if relation else (None, m)
+        return (self.name if relation or m.group('ws') else None), m
 
 
 class SpecialPseudoPattern(SelectorPattern):
@@ -335,28 +365,18 @@ class SpecialPseudoPattern(SelectorPattern):
             for pseudo in p[1]:
                 self.patterns[pseudo] = pattern
 
-        self.matched_name = None  # type: SelectorPattern | None
         self.re_pseudo_name = re.compile(PAT_PSEUDO_CLASS_SPECIAL, re.I | re.X | re.U)
 
-    def get_name(self) -> str:
-        """Get name."""
-
-        return '' if self.matched_name is None else self.matched_name.get_name()
-
-    def match(self, selector: str, index: int, flags: int) -> Match[str] | None:
+    def match(self, selector: str, index: int, flags: int) -> tuple[str | None, Match[str]] | None:
         """Match the selector."""
 
-        pseudo = None
         m = self.re_pseudo_name.match(selector, index)
         if m:
             name = util.lower(css_unescape(m.group('name')))
             pattern = self.patterns.get(name)
             if pattern:
-                pseudo = pattern.match(selector, index, flags)
-                if pseudo:
-                    self.matched_name = pattern
-
-        return pseudo
+                return pattern.match(selector, index, flags)
+        return None
 
 
 class _Selector:
@@ -455,7 +475,7 @@ class CSSParser:
         SelectorPattern("class", PAT_CLASS),
         SelectorPattern("tag", PAT_TAG),
         SelectorPattern("attribute", PAT_ATTR),
-        SelectorPattern("combine", PAT_COMBINE)
+        SelectorPatternCombinator("combine", PAT_COMBINE)
     )
 
     def __init__(
@@ -821,7 +841,7 @@ class CSSParser:
     ) -> tuple[bool, _Selector, str]:
         """Parse combinator tokens."""
 
-        combinator = m.group('relation').strip()
+        combinator = m.group('relation')
         if not combinator:
             combinator = WS_COMBINATOR
         if combinator == COMMA_COMBINATOR:
@@ -866,7 +886,7 @@ class CSSParser:
     ) -> tuple[bool, _Selector]:
         """Parse combinator tokens."""
 
-        combinator = m.group('relation').strip()
+        combinator = m.group('relation')
         if not combinator:
             combinator = WS_COMBINATOR
         if not has_selector:
@@ -1157,26 +1177,24 @@ class CSSParser:
     def selector_iter(self, pattern: str) -> Iterator[tuple[str, Match[str]]]:
         """Iterate selector tokens."""
 
-        # Ignore whitespace and comments at start and end of pattern
-        m = RE_WS_BEGIN.search(pattern)
-        index = m.end(0) if m else 0
-        m = RE_WS_END.search(pattern)
-        end = (m.start(0) - 1) if m else (len(pattern) - 1)
+        index = 0
+        end = len(pattern) - 1
 
         if self.debug:  # pragma: no cover
             print(f'## PARSING: {pattern!r}')
         while index <= end:
-            m = None
+            token = None
             for v in self.css_tokens:
-                m = v.match(pattern, index, self.flags)
-                if m:
-                    name = v.get_name()
+                token = v.match(pattern, index, self.flags)
+                if token is not None:
+                    name, m = token
                     if self.debug:  # pragma: no cover
-                        print(f"TOKEN: '{name}' --> {m.group(0)!r} at position {m.start(0)}")
+                        print(f"TOKEN: '{name or 'consumed'}' --> {m.group(0)!r} at position {m.start(0)}")
                     index = m.end(0)
-                    yield name, m
+                    if name is not None:
+                        yield name, m
                     break
-            if m is None:
+            if token is None:
                 c = pattern[index]
                 # If the character represents the start of one of the known selector types,
                 # throw an exception mentioning that the known selector type is in error;
