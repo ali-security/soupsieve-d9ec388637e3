@@ -570,6 +570,7 @@ class CSSMatch(_DocumentNav):
         self.enable_cache = not bool(self.flags & util.NOCACHE)
         self.iframe_restrict = False
         self.sib_cache = {}  # type: dict[tuple[int, int], int]
+        self.anc_cache = {}  # type: dict[tuple[int, int, bool], bool]
         self.index_cache = {}  # type: dict[int, dict[int, int]]
 
         # Find the root element for the whole tree
@@ -598,6 +599,7 @@ class CSSMatch(_DocumentNav):
         """Reset."""
 
         self.sib_cache.clear()
+        self.anc_cache.clear()
         self.index_cache.clear()
 
     def supports_namespaces(self) -> bool:
@@ -922,6 +924,32 @@ class CSSMatch(_DocumentNav):
 
         return found
 
+    def match_ancestor(self, el: bs4.Tag, relation: ct.SelectorList) -> MatchGenerator:
+        """
+        Match descendant combinator.
+
+        A selector with several descendant combinators tries every ancestor for each one, which is
+        a polynomial of the depth with a degree of the number of combinators. Every element visited
+        on the walk shares the result, so cache whether each one is or has a matching ancestor.
+        """
+
+        found = False
+        visited = []  # type: list[tuple[int, int, bool]]
+        parent = self.get_parent(el, no_iframe=self.iframe_restrict)
+        while not found and parent:
+            key = (id(parent), id(relation), self.iframe_restrict)
+            if key in self.anc_cache:
+                found = self.anc_cache[key]
+                break
+            visited.append(key)
+            found = yield parent, relation
+            parent = self.get_parent(parent, no_iframe=self.iframe_restrict)
+
+        for key in visited:
+            self.anc_cache[key] = found
+
+        return found
+
     def match_past_relations(self, el: bs4.Tag, relation: ct.SelectorList) -> MatchGenerator:
         """Match past relationship."""
 
@@ -931,10 +959,13 @@ class CSSMatch(_DocumentNav):
             return found
 
         if relation[0].rel_type == REL_PARENT:
-            parent = self.get_parent(el, no_iframe=self.iframe_restrict)
-            while not found and parent:
-                found = yield parent, relation
-                parent = self.get_parent(parent, no_iframe=self.iframe_restrict)
+            if self.enable_cache:
+                found = yield from self.match_ancestor(el, relation)
+            else:
+                parent = self.get_parent(el, no_iframe=self.iframe_restrict)
+                while not found and parent:
+                    found = yield parent, relation
+                    parent = self.get_parent(parent, no_iframe=self.iframe_restrict)
         elif relation[0].rel_type == REL_CLOSE_PARENT:
             parent = self.get_parent(el, no_iframe=self.iframe_restrict)
             if parent:
