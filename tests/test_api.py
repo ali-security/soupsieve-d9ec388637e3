@@ -1,5 +1,6 @@
 """Test Soup Sieve API."""
 import soupsieve as sv
+import bs4
 from . import util
 import copy
 import random
@@ -447,6 +448,100 @@ class TestSoupSieve(util.TestCase):
         self.assertTrue(p5 == p3)
         self.assertTrue(p5 is not p4)
 
+    def test_pickle_nested(self):
+        """Test pickling selectors that contain nested selector objects."""
+
+        # Avoid "no match" pseudo-classes, such as `:focus`, as they reduce the entire compound
+        # selector to `ct.SelectorNull`, and none of the nested objects would be pickled.
+        markup = """
+        <div>
+        <p id="id" class="class a" lang="en">some text<span class="b"></span></p>
+        <p id="other" class="class" lang="en">some text<span class="b"></span></p>
+        </div>
+        <h1 id="header"></h1>
+        """
+
+        p1 = sv.compile(
+            'div > p.class#id[id]:nth-child(1 of .class):lang(en):-soup-contains("text"):has(> span:is(.a, .b)), '
+            ':--header',
+            {'html': 'http://www.w3.org/TR/html4/'},
+            custom={':--header': 'h1, h2'}
+        )
+        pp1 = pickle.loads(pickle.dumps(p1))
+        self.assertTrue(pp1 is not p1)
+        self.assertTrue(pp1 == p1)
+
+        # Deep copies are made in the same way as pickling.
+        p2 = copy.deepcopy(p1)
+        self.assertTrue(p2 is not p1)
+        self.assertTrue(p2 == p1)
+
+        soup = self.soup(markup, 'html.parser')
+        ids = ['id', 'header']
+        self.assertEqual([el.attrs['id'] for el in p1.select(soup)], ids)
+        self.assertEqual([el.attrs['id'] for el in pp1.select(soup)], ids)
+        self.assertEqual([el.attrs['id'] for el in p2.select(soup)], ids)
+
+    def test_pickle_null_and_selector(self):
+        """Test pickling a selector list that mixes null selectors with real selectors."""
+
+        # `:focus` can never match, so the first selector is `ct.SelectorNull`, while the second is a real selector.
+        p1 = sv.compile('p:focus, div')
+        self.assertTrue(isinstance(p1.selectors[0], sv.ct.SelectorNull))
+        self.assertTrue(isinstance(p1.selectors[1], sv.ct.Selector))
+
+        pp1 = pickle.loads(pickle.dumps(p1))
+        self.assertTrue(pp1 == p1)
+        self.assertTrue(isinstance(pp1.selectors[0], sv.ct.SelectorNull))
+        self.assertTrue(isinstance(pp1.selectors[1], sv.ct.Selector))
+        self.assertTrue(pp1.selectors[1] is not p1.selectors[1])
+
+    def test_pickle_shared(self):
+        """Test that objects shared within a selector are still shared after pickling."""
+
+        # The built-in selector list for `:checked` is reused each time it is referenced.
+        p1 = sv.compile(':checked:checked')
+        first, second = p1.selectors[0].selectors
+        self.assertTrue(first is second)
+
+        pp1 = pickle.loads(pickle.dumps(p1))
+        self.assertTrue(pp1 == p1)
+        first, second = pp1.selectors[0].selectors
+        self.assertTrue(first is second)
+        self.assertTrue(first is not p1.selectors[0].selectors[0])
+
+        # A shared object is only stored once, so referencing it twice doesn't add to what is pickled.
+        _, (nodes1,) = sv.ct._pickle(p1)
+        _, (nodes2,) = sv.ct._pickle(sv.compile(':checked'))
+        self.assertEqual(len(nodes1), len(nodes2))
+
+    def test_equal_shared(self):
+        """Test equality of distinct selectors that share nested objects."""
+
+        # Different namespaces cause separate compiles, but the built-in selector list for `:checked`
+        # is reused by both, so the comparison reaches the same nested object on both sides.
+        p1 = sv.compile(':checked').selectors
+        p2 = sv.compile(':checked', namespaces={'x': 'y'}).selectors
+        self.assertTrue(p1 is not p2)
+        self.assertTrue(p1[0].selectors[0] is p2[0].selectors[0])
+        self.assertTrue(p1 == p2)
+        self.assertFalse(p1 != p2)
+
+    @pytest.mark.skipif(hash(-1) != hash(-2), reason='requires `-1` and `-2` to have the same hash')
+    def test_equal_hash_collision(self):
+        """Test that selectors with the same hash, but different values, are not equal."""
+
+        # `-1` and `-2` have the same hash in CPython (and PyPy), so these selectors only differ by `a`
+        # in `an+b`, which isn't reflected in the hash. Equality must compare the values.
+        # This is an implementation detail, so the test is skipped where it doesn't hold.
+        p1 = sv.compile(':nth-child(-n+3)').selectors
+        p2 = sv.compile(':nth-child(-2n+3)').selectors
+        self.assertEqual(p1[0].nth[0].a, -1)
+        self.assertEqual(p2[0].nth[0].a, -2)
+        self.assertEqual(hash(p1), hash(p2))
+        self.assertFalse(p1 == p2)
+        self.assertTrue(p1 != p2)
+
     def test_cache(self):
         """Test cache."""
 
@@ -675,3 +770,226 @@ class TestSyntaxErrorReporting(util.TestCase):
         self.assertEqual(e.line, None)
         self.assertEqual(e.col, None)
         self.assertEqual(str(e), 'Syntax Message')
+
+
+class TestDeepNesting(util.TestCase):
+    """
+    Test that deeply nested selectors and documents do not exhaust the Python call stack.
+
+    Nesting deeper than the recursion limit used to raise `RecursionError` while parsing,
+    freezing, matching, pickling, comparing, or representing selectors.
+    """
+
+    # Deeper than Python's default recursion limit, but within the selector limit.
+    DEPTH = 1500
+
+    def nest(self, start, inner, end=')'):
+        """Nest `inner` between `start` and `end`, `DEPTH` times."""
+
+        return start * self.DEPTH + inner + end * self.DEPTH
+
+    def html(self, markup):
+        """Parse markup with a parser that doesn't recurse on nested elements."""
+
+        return bs4.BeautifulSoup(markup, 'html.parser')
+
+    def test_nested_pseudo_class_compile(self):
+        """Test compiling pseudo-classes with selector lists nested deeper than the recursion limit."""
+
+        soup = self.html('<div id="1"><span id="2"></span></div>')
+        for start, expected in (
+            (':is(', ['2']),
+            (':where(', ['2']),
+            (':not(', ['2']),
+            (':has(', []),
+            (':host-context(', []),
+            (':nth-child(1 of ', None),
+            (':nth-last-child(2n + 1 of ', None)
+        ):
+            pattern = self.nest(start, 'span')
+            selector = sv.compile(pattern)
+            self.assertEqual(selector.pattern, pattern)
+            if expected is not None:
+                self.assertEqual([el.attrs['id'] for el in selector.select(soup)], expected)
+
+    def test_nested_pseudo_class_errors(self):
+        """Test that bad deeply nested selectors fail with the documented exceptions."""
+
+        # Unclosed
+        with self.assertRaises(sv.SelectorSyntaxError):
+            sv.compile(':is(' * self.DEPTH + 'span')
+
+        # Empty
+        with self.assertRaises(sv.SelectorSyntaxError):
+            sv.compile(self.nest(':not(', ''))
+
+        # Nesting is bound by the selector limit
+        depth = sv.cp.SELECTOR_LIMIT + 1
+        with self.assertRaises(ValueError):
+            sv.compile(':is(' * depth + 'span' + ')' * depth)
+
+    def test_nested_pseudo_class_match(self):
+        """Test matching pseudo-classes nested deeper than the recursion limit against a deep document."""
+
+        soup = self.html(self.nest('<div>', '<span></span>', '</div>'))
+        top = soup.div
+
+        self.assertTrue(sv.match(self.nest('div:has(> ', 'span'), top))
+        self.assertFalse(sv.match(self.nest('div:has(> ', 'p'), top))
+
+    def prebuilt(self, name):
+        """Build selector lists nested `DEPTH` times without the parser: `:is(:is(...name))`."""
+
+        selectors = sv.ct.SelectorList(
+            [sv.ct.Selector(sv.ct.SelectorTag(name, None), (), (), (), (), (), sv.ct.SelectorList(), None, (), (), 0)]
+        )
+        for _ in range(self.DEPTH):
+            selectors = sv.ct.SelectorList(
+                [sv.ct.Selector(None, (), (), (), (), (selectors,), sv.ct.SelectorList(), None, (), (), 0)]
+            )
+        return selectors
+
+    def test_prebuilt_nested_selector_match(self):
+        """Test matching deeply nested selector lists that were not created by the parser."""
+
+        selectors = self.prebuilt('span')
+
+        soup = self.html('<div><span></span></div>')
+        self.assertTrue(sv.cm.CSSMatch(selectors, soup.span, None, 0).match(soup.span))
+        self.assertFalse(sv.cm.CSSMatch(selectors, soup.div, None, 0).match(soup.div))
+
+    def test_prebuilt_nested_selector_equal(self):
+        """Test comparing deeply nested selector lists that were not created by the parser."""
+
+        s1 = self.prebuilt('span')
+        s2 = self.prebuilt('span')
+        s3 = self.prebuilt('div')
+        self.assertTrue(s1 is not s2)
+
+        self.assertTrue(s1 == s2)
+        self.assertFalse(s1 != s2)
+        self.assertFalse(s1 == s3)
+        self.assertTrue(s1 != s3)
+
+    def test_prebuilt_nested_selector_pickle(self):
+        """Test pickling and copying deeply nested selector lists that were not created by the parser."""
+
+        s1 = self.prebuilt('span')
+        data = pickle.dumps(s1)
+        ps1 = pickle.loads(data)
+        self.assertTrue(ps1 is not s1)
+        self.assertTrue(isinstance(ps1, sv.ct.SelectorList))
+        self.assertEqual(hash(ps1), hash(s1))
+
+        cs1 = copy.deepcopy(s1)
+        self.assertTrue(cs1 is not s1)
+        self.assertEqual(hash(cs1), hash(s1))
+
+        soup = self.html('<div><span></span></div>')
+        for s in (ps1, cs1):
+            self.assertTrue(sv.cm.CSSMatch(s, soup.span, None, 0).match(soup.span))
+            self.assertFalse(sv.cm.CSSMatch(s, soup.div, None, 0).match(soup.div))
+
+    def test_prebuilt_nested_selector_repr(self):
+        """Test representing deeply nested selector lists that were not created by the parser."""
+
+        text = repr(self.prebuilt('span'))
+        self.assertTrue(text.startswith('SelectorList(selectors=(Selector(tag=None, ids=(), classes=(), '))
+        self.assertEqual(text.count("SelectorTag(name='span', prefix=None)"), 1)
+        self.assertEqual(text.count('SelectorList('), (self.DEPTH + 1) * 2)
+        self.assertEqual(str(self.prebuilt('span')), text)
+
+    def test_long_combinator_chain(self):
+        """Test compiling and matching chains of combinators longer than the recursion limit."""
+
+        soup = self.html(self.nest('<div>', '', '</div>'))
+        divs = soup.find_all('div')
+        self.assertEqual(len(divs), self.DEPTH)
+        top = divs[0]
+        deepest = divs[-1]
+
+        self.assertTrue(sv.match(' > '.join(['div'] * self.DEPTH), deepest))
+        self.assertFalse(sv.match(' > '.join(['div'] * (self.DEPTH + 1)), deepest))
+        self.assertTrue(sv.match(' '.join(['div'] * self.DEPTH), deepest))
+        self.assertTrue(sv.match(':has(> ' + ' > '.join(['div'] * (self.DEPTH - 1)) + ')', top))
+        self.assertFalse(sv.match(':has(> ' + ' > '.join(['div'] * self.DEPTH) + ')', top))
+
+        soup = self.html('<div>' + '<p></p>' * self.DEPTH + '</div>')
+        last = soup.find_all('p')[-1]
+        self.assertTrue(sv.match(' + '.join(['p'] * self.DEPTH), last))
+        self.assertFalse(sv.match(' + '.join(['p'] * (self.DEPTH + 1)), last))
+
+    def test_deep_document_direction(self):
+        """Test resolving directionality in documents nested deeper than the recursion limit."""
+
+        for text, ltr in (('text', True), ('שלום', False)):
+            soup = self.html('<div dir="auto">' + self.nest('<span>', text, '</span>') + '</div>')
+            deepest = soup.find_all('span')[-1]
+
+            # Directionality of the root is found from text nested deep inside of it.
+            self.assertEqual(sv.match(':dir(ltr)', soup.div), ltr)
+            self.assertEqual(sv.match(':dir(rtl)', soup.div), not ltr)
+
+            # Directionality of the deepest element is inherited from the root.
+            self.assertEqual(sv.match(':dir(ltr)', deepest), ltr)
+            self.assertEqual(sv.match(':dir(rtl)', deepest), not ltr)
+
+    def test_deep_selector_pickle_copy_equal_repr(self):
+        """Test pickling, copying, comparing, and representing deeply nested selectors."""
+
+        pattern = self.nest(':is(', 'div > ' * self.DEPTH + 'span')
+        p1 = sv.compile(pattern)
+
+        pp1 = pickle.loads(pickle.dumps(p1))
+        self.assertTrue(pp1 is not p1)
+        self.assertTrue(pp1 == p1)
+        self.assertFalse(pp1 != p1)
+
+        p2 = copy.deepcopy(p1)
+        self.assertTrue(p2 is not p1)
+        self.assertTrue(p2 == p1)
+
+        p3 = copy.copy(p1)
+        self.assertTrue(p3 is not p1)
+        self.assertTrue(p3 == p1)
+
+        # Separate compiles of different patterns are not equal.
+        p4 = sv.compile(self.nest(':is(', 'div > ' * self.DEPTH + 'p'))
+        self.assertTrue(p4 != p1)
+        self.assertFalse(p4 == p1)
+
+        # Separate compiles of the same pattern are equal.
+        sv.purge()
+        p5 = sv.compile(pattern)
+        self.assertTrue(p5 is not p1)
+        self.assertTrue(p5 == p1)
+
+        text = repr(p1.selectors)
+        self.assertTrue(text.startswith('SelectorList(selectors=(Selector(tag=SelectorTag('))
+        self.assertEqual(text.count('SelectorList('), repr(pp1.selectors).count('SelectorList('))
+        self.assertTrue(text.count('SelectorList(') > self.DEPTH * 2)
+        self.assertEqual(str(p1.selectors), text)
+
+        soup = self.html(self.nest('<div>', '<span></span>', '</div>'))
+        for p in (p1, pp1, p2, p3):
+            self.assertTrue(p.match(soup.span))
+            self.assertFalse(p.match(soup.div))
+
+    def test_long_custom_selector_chain(self):
+        """Test custom selectors that depend on each other in a chain longer than the recursion limit."""
+
+        soup = self.html('<div id="1"><span id="2"></span></div>')
+
+        custom = {f':--c{i}': f':--c{i + 1}' for i in range(self.DEPTH)}
+        custom[f':--c{self.DEPTH}'] = 'span'
+        self.assertEqual([el.attrs['id'] for el in sv.compile(':--c0', custom=custom).select(soup)], ['2'])
+
+        # Dependencies can be defined in any order.
+        sv.purge()
+        reverse = dict(reversed(list(custom.items())))
+        self.assertEqual([el.attrs['id'] for el in sv.compile('div, :--c0', custom=reverse).select(soup)], ['1', '2'])
+
+        # A circular dependency is still caught.
+        custom[f':--c{self.DEPTH}'] = 'span:--c0'
+        with self.assertRaises(sv.SelectorSyntaxError):
+            sv.compile(':--c0', custom=custom)

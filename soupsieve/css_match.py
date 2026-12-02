@@ -6,7 +6,7 @@ import re
 from . import css_types as ct
 import unicodedata
 import bs4
-from typing import Iterator, Iterable, Any, Callable, Sequence, Any, cast  # noqa: F401, F811
+from typing import Generator, Iterator, Iterable, Any, Callable, Sequence, Any, cast, TYPE_CHECKING  # noqa: F401, F811
 
 # Empty tag pattern (whitespace okay)
 RE_NOT_EMPTY = re.compile('[^ \t\r\n\f]')
@@ -24,6 +24,12 @@ REL_HAS_PARENT = ': '
 REL_HAS_CLOSE_PARENT = ':>'
 REL_HAS_SIBLING = ':~'
 REL_HAS_CLOSE_SIBLING = ':+'
+
+# `bs4` imports this module while it is still initializing,
+# so these must only be evaluated when type checking.
+if TYPE_CHECKING:  # pragma: no cover
+    MatchRequest = tuple[bs4.Tag, ct.SelectorList]
+    MatchGenerator = Generator[MatchRequest, bool, bool]
 
 NS_XHTML = 'http://www.w3.org/1999/xhtml'
 NS_XML = 'http://www.w3.org/XML/1998/namespace'
@@ -632,40 +638,46 @@ class CSSMatch(_DocumentNav):
         return util.lower(prefix) if prefix is not None and not self.is_xml else prefix
 
     def find_bidi(self, el: bs4.Tag) -> int | None:
-        """Get directionality from element text."""
+        """
+        Get directionality from element text.
 
-        for node in self.get_children(el):
+        Elements can be nested very deeply, so descend into child elements with
+        an explicit stack of child iterators instead of recursing.
+        """
 
-            # Analyze child text nodes
-            if self.is_tag(node):
+        stack = [self.get_children(el)]
+        while stack:
+            for node in stack[-1]:
 
-                # Avoid analyzing certain elements specified in the specification.
-                direction = DIR_MAP.get(util.lower(self.get_attribute_by_name(node, 'dir', '')), None)  # type: ignore[arg-type]
-                name = self.get_tag(node)  # type: ignore[arg-type]
-                if (
-                    (name and name in ('bdi', 'script', 'style', 'textarea', 'iframe')) or
-                    not self.is_html_tag(node) or  # type: ignore[arg-type]
-                    direction is not None
-                ):
-                    continue  # pragma: no cover
+                # Analyze child text nodes
+                if self.is_tag(node):
 
-                # Check directionality of this node's text
-                value = self.find_bidi(node)  # type: ignore[arg-type]
-                if value is not None:
-                    return value
+                    # Avoid analyzing certain elements specified in the specification.
+                    direction = DIR_MAP.get(util.lower(self.get_attribute_by_name(node, 'dir', '')), None)  # type: ignore[arg-type]
+                    name = self.get_tag(node)  # type: ignore[arg-type]
+                    if (
+                        (name and name in ('bdi', 'script', 'style', 'textarea', 'iframe')) or
+                        not self.is_html_tag(node) or  # type: ignore[arg-type]
+                        direction is not None
+                    ):
+                        continue  # pragma: no cover
 
-                # Direction could not be determined
-                continue  # pragma: no cover
+                    # Check directionality of this node's text, then resume with the remaining siblings.
+                    stack.append(self.get_children(node))  # type: ignore[arg-type]
+                    break
 
-            # Skip `doctype` comments, etc.
-            if self.is_special_string(node):
-                continue
+                # Skip `doctype` comments, etc.
+                if self.is_special_string(node):
+                    continue
 
-            # Analyze text nodes for directionality.
-            for c in node:  # type: ignore[attr-defined]
-                bidi = unicodedata.bidirectional(c)
-                if bidi in ('AL', 'R', 'L'):
-                    return ct.SEL_DIR_LTR if bidi == 'L' else ct.SEL_DIR_RTL
+                # Analyze text nodes for directionality.
+                for c in node:  # type: ignore[attr-defined]
+                    bidi = unicodedata.bidirectional(c)
+                    if bidi in ('AL', 'R', 'L'):
+                        return ct.SEL_DIR_LTR if bidi == 'L' else ct.SEL_DIR_RTL
+            else:
+                # All children have been analyzed and direction could not be determined.
+                stack.pop()
         return None
 
     def extended_language_filter(self, lang_range: str, lang_tag: str) -> bool:
@@ -852,7 +864,7 @@ class CSSMatch(_DocumentNav):
         index = self.index_cache[key].get(id(target), -1)
         return start <= index < (end if end is not None else len(parent.contents))
 
-    def match_general_sibling(self, el: bs4.Tag, relation: ct.SelectorList) -> bool:
+    def match_general_sibling(self, el: bs4.Tag, relation: ct.SelectorList) -> MatchGenerator:
         """Match general sibling combinator."""
 
         found = False
@@ -897,7 +909,7 @@ class CSSMatch(_DocumentNav):
                 passed = True
 
             # We found the furthest sibling.
-            if self.match_selectors(child, relation):
+            if (yield child, relation):
                 found = True
                 break
 
@@ -910,7 +922,7 @@ class CSSMatch(_DocumentNav):
 
         return found
 
-    def match_past_relations(self, el: bs4.Tag, relation: ct.SelectorList) -> bool:
+    def match_past_relations(self, el: bs4.Tag, relation: ct.SelectorList) -> MatchGenerator:
         """Match past relationship."""
 
         found = False
@@ -921,27 +933,32 @@ class CSSMatch(_DocumentNav):
         if relation[0].rel_type == REL_PARENT:
             parent = self.get_parent(el, no_iframe=self.iframe_restrict)
             while not found and parent:
-                found = self.match_selectors(parent, relation)
+                found = yield parent, relation
                 parent = self.get_parent(parent, no_iframe=self.iframe_restrict)
         elif relation[0].rel_type == REL_CLOSE_PARENT:
             parent = self.get_parent(el, no_iframe=self.iframe_restrict)
             if parent:
-                found = self.match_selectors(parent, relation)
+                found = yield parent, relation
         elif relation[0].rel_type == REL_SIBLING:
             if self.enable_cache:
-                found = self.match_general_sibling(el, relation)
+                found = yield from self.match_general_sibling(el, relation)
             else:
                 sibling = self.get_previous_tag(el)
                 while not found and sibling:
-                    found = self.match_selectors(sibling, relation)
+                    found = yield sibling, relation
                     sibling = self.get_previous_tag(sibling)
         elif relation[0].rel_type == REL_CLOSE_SIBLING:
             sibling = self.get_previous_tag(el)
             if sibling and self.is_tag(sibling):
-                found = self.match_selectors(sibling, relation)
+                found = yield sibling, relation
         return found
 
-    def match_future_child(self, parent: bs4.Tag, relation: ct.SelectorList, recursive: bool = False) -> bool:
+    def match_future_child(
+        self,
+        parent: bs4.Tag,
+        relation: ct.SelectorList,
+        recursive: bool = False
+    ) -> MatchGenerator:
         """Match future child."""
 
         match = False
@@ -950,12 +967,12 @@ class CSSMatch(_DocumentNav):
         else:
             children = self.get_tag_children
         for child in children(parent, no_iframe=self.iframe_restrict):
-            match = self.match_selectors(child, relation)
+            match = yield child, relation
             if match:
                 break
         return match
 
-    def match_future_relations(self, el: bs4.Tag, relation: ct.SelectorList) -> bool:
+    def match_future_relations(self, el: bs4.Tag, relation: ct.SelectorList) -> MatchGenerator:
         """Match future relationship."""
 
         found = False
@@ -964,24 +981,24 @@ class CSSMatch(_DocumentNav):
             return found
 
         if relation[0].rel_type == REL_HAS_PARENT:
-            found = self.match_future_child(el, relation, True)
+            found = yield from self.match_future_child(el, relation, True)
         elif relation[0].rel_type == REL_HAS_CLOSE_PARENT:
-            found = self.match_future_child(el, relation)
+            found = yield from self.match_future_child(el, relation)
         elif relation[0].rel_type == REL_HAS_SIBLING:
             if self.enable_cache:
-                found = self.match_general_sibling(el, relation)
+                found = yield from self.match_general_sibling(el, relation)
             else:
                 sibling = self.get_next_tag(el)
                 while not found and sibling:
-                    found = self.match_selectors(sibling, relation)
+                    found = yield sibling, relation
                     sibling = self.get_next_tag(sibling)
         elif relation[0].rel_type == REL_HAS_CLOSE_SIBLING:
             sibling = self.get_next_tag(el)
             if sibling and self.is_tag(sibling):
-                found = self.match_selectors(sibling, relation)
+                found = yield sibling, relation
         return found
 
-    def match_relations(self, el: bs4.Tag, relation: ct.SelectorList) -> bool:
+    def match_relations(self, el: bs4.Tag, relation: ct.SelectorList) -> MatchGenerator:
         """Match relationship to other elements."""
 
         found = False
@@ -990,9 +1007,9 @@ class CSSMatch(_DocumentNav):
             return found
 
         if relation[0].rel_type.startswith(':'):
-            found = self.match_future_relations(el, relation)
+            found = yield from self.match_future_relations(el, relation)
         else:
-            found = self.match_past_relations(el, relation)
+            found = yield from self.match_past_relations(el, relation)
 
         return found
 
@@ -1056,14 +1073,14 @@ class CSSMatch(_DocumentNav):
             (self.get_tag_ns(child) == self.get_tag_ns(el))
         )
 
-    def match_nth(self, el: bs4.Tag, nth: tuple[ct.SelectorNth, ...]) -> bool:
+    def match_nth(self, el: bs4.Tag, nth: tuple[ct.SelectorNth, ...]) -> MatchGenerator:
         """Match `nth` elements."""
 
         matched = True
 
         for n in nth:
             matched = False
-            if n.selectors and not self.match_selectors(el, n.selectors):
+            if n.selectors and not (yield el, n.selectors):
                 break
             parent = self.get_parent(el)  # type: bs4.Tag | None
             if parent is None:
@@ -1130,7 +1147,7 @@ class CSSMatch(_DocumentNav):
                     if not isinstance(child, bs4.Tag):
                         continue
                     # Handle `of S` in `nth-child`
-                    if n.selectors and not self.match_selectors(child, n.selectors):
+                    if n.selectors and not (yield child, n.selectors):
                         continue
                     # Handle `of-type`
                     if n.of_type and not self.match_nth_tag_type(el, child):
@@ -1170,12 +1187,12 @@ class CSSMatch(_DocumentNav):
                 break
         return is_empty
 
-    def match_subselectors(self, el: bs4.Tag, selectors: tuple[ct.SelectorList, ...]) -> bool:
+    def match_subselectors(self, el: bs4.Tag, selectors: tuple[ct.SelectorList, ...]) -> MatchGenerator:
         """Match selectors."""
 
         match = True
         for sel in selectors:
-            if not self.match_selectors(el, sel):
+            if not (yield el, sel):
                 match = False
         return match
 
@@ -1402,57 +1419,61 @@ class CSSMatch(_DocumentNav):
         if directionality & ct.SEL_DIR_LTR and directionality & ct.SEL_DIR_RTL:
             return False
 
-        if el is None or not self.is_html_tag(el):
-            return False
+        # Elements can be nested very deeply, so walk up the parents in a loop instead of recursing.
+        while True:
+            if el is None or not self.is_html_tag(el):
+                return False
 
-        # Element has defined direction of left to right or right to left
-        direction = DIR_MAP.get(util.lower(self.get_attribute_by_name(el, 'dir', '')), None)
-        if direction not in (None, 0):
-            return direction == directionality
-
-        # Element is the document element (the root) and no direction assigned, assume left to right.
-        is_root = self.is_root(el)
-        if is_root and direction is None:
-            return ct.SEL_DIR_LTR == directionality
-
-        # If `input[type=telephone]` and no direction is assigned, assume left to right.
-        name = self.get_tag(el)
-        is_input = name == 'input'
-        is_textarea = name == 'textarea'
-        is_bdi = name == 'bdi'
-        itype = util.lower(self.get_attribute_by_name(el, 'type', '')) if is_input else ''
-        if is_input and itype == 'tel' and direction is None:
-            return ct.SEL_DIR_LTR == directionality
-
-        # Auto handling for text inputs
-        if ((is_input and itype in ('text', 'search', 'tel', 'url', 'email')) or is_textarea) and direction == 0:
-            if is_textarea:
-                value = ''.join(node for node in self.get_contents(el, no_iframe=True) if self.is_content_string(node))  # type: ignore[misc]
-            else:
-                value = cast(str, self.get_attribute_by_name(el, 'value', ''))
-            if value:
-                for c in value:
-                    bidi = unicodedata.bidirectional(c)
-                    if bidi in ('AL', 'R', 'L'):
-                        direction = ct.SEL_DIR_LTR if bidi == 'L' else ct.SEL_DIR_RTL
-                        return direction == directionality
-                # Assume left to right
-                return ct.SEL_DIR_LTR == directionality
-            elif is_root:
-                return ct.SEL_DIR_LTR == directionality
-            return self.match_dir(self.get_parent(el, no_iframe=True), directionality)
-
-        # Auto handling for `bdi` and other non text inputs.
-        if (is_bdi and direction is None) or direction == 0:
-            direction = self.find_bidi(el)
-            if direction is not None:
+            # Element has defined direction of left to right or right to left
+            direction = DIR_MAP.get(util.lower(self.get_attribute_by_name(el, 'dir', '')), None)
+            if direction not in (None, 0):
                 return direction == directionality
-            elif is_root:
-                return ct.SEL_DIR_LTR == directionality
-            return self.match_dir(self.get_parent(el, no_iframe=True), directionality)
 
-        # Match parents direction
-        return self.match_dir(self.get_parent(el, no_iframe=True), directionality)
+            # Element is the document element (the root) and no direction assigned, assume left to right.
+            is_root = self.is_root(el)
+            if is_root and direction is None:
+                return ct.SEL_DIR_LTR == directionality
+
+            # If `input[type=telephone]` and no direction is assigned, assume left to right.
+            name = self.get_tag(el)
+            is_input = name == 'input'
+            is_textarea = name == 'textarea'
+            is_bdi = name == 'bdi'
+            itype = util.lower(self.get_attribute_by_name(el, 'type', '')) if is_input else ''
+            if is_input and itype == 'tel' and direction is None:
+                return ct.SEL_DIR_LTR == directionality
+
+            # Auto handling for text inputs
+            if ((is_input and itype in ('text', 'search', 'tel', 'url', 'email')) or is_textarea) and direction == 0:
+                if is_textarea:
+                    value = ''.join(node for node in self.get_contents(el, no_iframe=True) if self.is_content_string(node))  # type: ignore[misc]
+                else:
+                    value = cast(str, self.get_attribute_by_name(el, 'value', ''))
+                if value:
+                    for c in value:
+                        bidi = unicodedata.bidirectional(c)
+                        if bidi in ('AL', 'R', 'L'):
+                            direction = ct.SEL_DIR_LTR if bidi == 'L' else ct.SEL_DIR_RTL
+                            return direction == directionality
+                    # Assume left to right
+                    return ct.SEL_DIR_LTR == directionality
+                elif is_root:
+                    return ct.SEL_DIR_LTR == directionality
+                el = self.get_parent(el, no_iframe=True)
+                continue
+
+            # Auto handling for `bdi` and other non text inputs.
+            if (is_bdi and direction is None) or direction == 0:
+                direction = self.find_bidi(el)
+                if direction is not None:
+                    return direction == directionality
+                elif is_root:
+                    return ct.SEL_DIR_LTR == directionality
+                el = self.get_parent(el, no_iframe=True)
+                continue
+
+            # Match parents direction
+            el = self.get_parent(el, no_iframe=True)
 
     def match_range(self, el: bs4.Tag, condition: int) -> bool:
         """
@@ -1533,7 +1554,49 @@ class CSSMatch(_DocumentNav):
         return match
 
     def match_selectors(self, el: bs4.Tag, selectors: ct.SelectorList) -> bool:
-        """Check if element matches one of the selectors."""
+        """
+        Check if element matches one of the selectors.
+
+        Since some selectors can have complex relationships, they may need to recursively
+        check if another relative element matches specific selectors. To avoid recursion,
+        generators are yielded instead whenever it needs to check if a relative element
+        satisfies specific selectors. These are evaluated with an explicit stack and the
+        result is sent back. We can check the end result of the generator once it is satisfied.
+        """
+
+        # Most matches never need a nested match, so avoid setting up the stack unless needed.
+        # `frame` yields a `bool` when it is done.
+        frame = self._match_selectors(el, selectors)
+        item = next(frame)
+        if isinstance(item, bool):
+            return item
+
+        # We need to setup a stack as a selector has sent back a match request.
+        stack = [frame]
+        while True:
+            if isinstance(item, bool):
+                # The current frame is done, send the result to the frame that requested it.
+                stack.pop()
+                if not stack:
+                    return item
+                item = stack[-1].send(item)
+            else:
+                # The current frame needs to know if a relative element matches the given selectors.
+                frame = self._match_selectors(*item)
+                stack.append(frame)
+                item = next(frame)
+
+    def _match_selectors(
+        self,
+        el: bs4.Tag,
+        selectors: ct.SelectorList
+    ) -> Generator[MatchRequest | bool, bool, None]:
+        """
+        Check if element matches one of the selectors, yielding requests to match nested selectors.
+
+        Yields `MatchRequest`s or affirmation as to whether a selector was matched. A match request
+        requires a boolean to be sent back to communicate whether the match was successful.
+        """
 
         match = False
         is_not = selectors.is_not
@@ -1568,7 +1631,7 @@ class CSSMatch(_DocumentNav):
                 if selector.flags & ct.SEL_PLACEHOLDER_SHOWN and not self.match_placeholder_shown(el):
                     continue
                 # Verify `nth` matches
-                if not self.match_nth(el, selector.nth):
+                if selector.nth and not (yield from self.match_nth(el, selector.nth)):
                     continue
                 if selector.flags & ct.SEL_EMPTY and not self.match_empty(el):
                     continue
@@ -1588,10 +1651,10 @@ class CSSMatch(_DocumentNav):
                 if selector.lang and not self.match_lang(el, selector.lang):
                     continue
                 # Verify pseudo selector patterns
-                if selector.selectors and not self.match_subselectors(el, selector.selectors):
+                if selector.selectors and not (yield from self.match_subselectors(el, selector.selectors)):
                     continue
                 # Verify relationship selectors
-                if selector.relation and not self.match_relations(el, selector.relation):
+                if selector.relation and not (yield from self.match_relations(el, selector.relation)):
                     continue
                 # Validate that the current default selector match corresponds to the first submit button in the form
                 if selector.flags & ct.SEL_DEFAULT and not self.match_default(el):
@@ -1614,7 +1677,7 @@ class CSSMatch(_DocumentNav):
             self.namespaces = namespaces
             self.iframe_restrict = iframe_restrict
 
-        return match
+        yield match
 
     def select(self, limit: int = 0) -> Iterator[bs4.Tag]:
         """Match all tags under the targeted tag."""
